@@ -12,10 +12,15 @@ command -v zip >/dev/null 2>&1 || {
   exit 1
 }
 
+if ! release_list="$(bash "$check_script" --print-files)"; then
+  printf 'Packaging failed: release checks failed\n' >&2
+  exit 1
+fi
+
 release_files=()
 while IFS= read -r file; do
   [[ -n "$file" ]] && release_files+=("$file")
-done < <("$check_script" --print-files)
+done <<< "$release_list"
 
 if ((${#release_files[@]} == 0)); then
   printf 'Packaging failed: release allowlist is empty\n' >&2
