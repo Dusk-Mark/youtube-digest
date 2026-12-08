@@ -119,6 +119,14 @@
               </div>
             </div>
             <p id="captionLanguages" hidden></p>
+            <div id="transcriptTranslationControls" hidden>
+              <div class="transcript-translation-controls">
+                <select id="transcriptTranslationRange" aria-label="翻译范围"></select>
+                <button class="enhance-btn" id="translateTranscriptBtn" type="button">翻译</button>
+                <button class="enhance-btn" id="stopTranscriptTranslationBtn" type="button" hidden>停止</button>
+              </div>
+              <p id="transcriptTranslationStatus" role="status"></p>
+            </div>
             <!-- Search stays inside the Transcript tab and never changes playback. -->
             <div class="transcript-search" role="search">
               <svg

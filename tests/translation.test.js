@@ -11,6 +11,7 @@ function loadSidepanelHelpers({
   sendMessage = () => Promise.resolve({}),
   setTimeoutImpl = () => 0,
   clearTimeoutImpl = () => {},
+  configureSandbox,
 } = {}) {
   const listeners = { addListener() {} };
   const sessionStorage = {};
@@ -67,6 +68,7 @@ function loadSidepanelHelpers({
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(read("sidepanel.js"), sandbox);
+  configureSandbox?.(sandbox);
   return sandbox.__YTD_TRANSCRIPT_TESTING__;
 }
 
@@ -206,11 +208,12 @@ function createFakeTimers() {
   };
 }
 
-function streamingResponse(chunks, { ok = true, status = 200 } = {}) {
+function streamingResponse(chunks, { ok = true, status = 200, contentType } = {}) {
   let index = 0;
   return {
     ok,
     status,
+    headers: { get: () => contentType },
     body: {
       getReader() {
         return {
@@ -257,7 +260,7 @@ test("new videos default to Original while returning videos restore their choice
 test("Overview shares the Transcript batch generation and retries when opened", () => {
   const js = read("sidepanel.js");
   const transcriptFunction = js.match(
-    /async function translateTranscript\(\)[\s\S]*?\n}\n\nfunction setTranslatingSpinner/,
+    /async function translateTranscript\(retryIndex\)[\s\S]*?\n}\n\nfunction setTranslatingSpinner/,
   )?.[0];
 
   assert.ok(transcriptFunction);
@@ -277,8 +280,70 @@ test("Overview shares the Transcript batch generation and retries when opened", 
   );
   assert.match(
     js,
-    /activeTabName === "overview"[\s\S]*?translateOverviewContent\(\)[\s\S]*?activeTabName === "notes"[\s\S]*?translateNotesContent\(\)[\s\S]*?activeTabName === "transcript"[\s\S]*?translateTranscript\(\)/,
+    /activeTabName === "overview"[\s\S]*?translateOverviewContent\(\)[\s\S]*?activeTabName === "notes"[\s\S]*?translateNotesContent\(\)/,
   );
+});
+
+test("manual transcript translation respects time ranges, cache, and stopping", async () => {
+  const requests = [];
+  const fields = new Map();
+  let sandbox;
+  loadSidepanelHelpers({
+    sendMessage(message) {
+      return new Promise((resolve) => requests.push({ message, resolve }));
+    },
+    configureSandbox(context) {
+      sandbox = context;
+    },
+  });
+
+  const segments = [0, 60, 599, 600, 800, 1000, 1199, 1200].map((start) => ({
+    id: String(start), start, text: "Caption " + start,
+  }));
+  sandbox.document.getElementById = (id) => {
+    if (!fields.has(id)) fields.set(id, { classList: { toggle() {} } });
+    return fields.get(id);
+  };
+  sandbox.getActiveTranscriptSegments = () => segments;
+  sandbox.refreshTranscriptSearch = () => {};
+  sandbox.updateCache = async () => {};
+  sandbox.updateTranslatedRow = () => {};
+  vm.runInContext('currentVideoId = "video"; currentTranscriptMode = "bilingual";', sandbox);
+
+  const range = sandbox.document.getElementById("transcriptTranslationRange");
+  const sent = (index) => Array.from(requests[index].message.content.segments, ({ id }) => id);
+  const complete = (index) => requests[index].resolve({
+    success: true,
+    translatedContent: { segments: sent(index).map((id) => ({ id, text: "已翻译" })) },
+  });
+  assert.equal(requests.length, 0);
+  range.value = "2";
+  const section = sandbox.translateTranscript();
+  assert.deepEqual(sent(0), ["600", "800", "1000"]);
+  vm.runInContext("transcriptTranslationJob.stopped = true;", sandbox);
+  complete(0);
+  await section;
+  assert.equal(requests.length, 1);
+
+  range.value = "0";
+  const all = sandbox.translateTranscript();
+  assert.deepEqual(sent(1), ["0", "60", "599"]);
+  await sandbox.translateTranscript();
+  assert.equal(requests.length, 2);
+  complete(1);
+  await new Promise(setImmediate);
+  assert.deepEqual(sent(2), ["1199", "1200"]);
+  complete(2);
+  await all;
+  await sandbox.translateTranscript();
+  assert.equal(requests.length, 3);
+
+  vm.runInContext("transcriptParagraphCache.clear();", sandbox);
+  const failing = sandbox.translateTranscript();
+  requests[3].resolve({ success: false, error: "Provider timed out" });
+  await failing;
+  assert.equal(requests.length, 4, "a failed batch must not send later batches");
+  assert.match(fields.get("transcriptTranslationStatus").textContent, /Provider timed out/);
 });
 
 test("transcript reading position survives a side panel close", async () => {
@@ -577,6 +642,49 @@ test("blank-line chunks reset provider idle timeout and valid JSON succeeds", as
   assert.equal(timers.activeCount(120_000), 0);
 });
 
+test("Qwen translation assembles JSON split across SSE messages and network chunks", async () => {
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (_url, options) => {
+      const body = JSON.parse(options.body);
+      assert.equal(body.stream, true);
+      assert.equal(body.enable_thinking, false);
+      const frame = (delta, finish_reason = null) =>
+        "data: " + JSON.stringify({ choices: [{ delta, finish_reason }] }) + "\r\n\r\n";
+      const wire = encode(
+        frame({ content: '{"segments":[' }) +
+        frame({ content: '{"id":"a","text":"译文"}]}' }) +
+        frame({}, "stop") + "data: [DONE]\n\n",
+      );
+      return streamingResponse(
+        [wire.slice(0, 10), wire.slice(10, 133), wire.slice(133)],
+        { contentType: "text/event-stream; charset=utf-8" },
+      );
+    },
+  });
+  const result = await helpers.callAiTranslation("Translate.", "Hello.");
+  assert.equal(result.success, true);
+  assert.deepEqual(JSON.parse(result.text), { segments: [{ id: "a", text: "译文" }] });
+});
+
+test("cancelling a subtitle batch aborts the provider fetch", async () => {
+  const controller = new AbortController();
+  let start;
+  const started = new Promise((resolve) => { start = resolve; });
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (_url, { signal }) => {
+      start(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    },
+  });
+  const pending = helpers.callAiTranslation("Translate.", "Hello.", { signal: controller.signal });
+  const providerSignal = await started;
+  controller.abort();
+  assert.equal(providerSignal.aborted, true);
+  assert.equal((await pending).success, false);
+});
+
 test("provider idle silence aborts with a distinct Retry-able error", async () => {
   const timers = createFakeTimers();
   const helpers = loadBackgroundHelpers({
@@ -677,7 +785,7 @@ test("provider response reader rejects bodies over 2 MiB", async () => {
   assert.match(result.error, /2 MiB limit/);
 });
 
-test("Qwen retries one empty transcript JSON response without response_format", async () => {
+test("Qwen translation reports reasoning-only output without making another request", async () => {
   const requests = [];
   const helpers = loadBackgroundHelpers({
     fetchImpl: async (url, options) => {
@@ -690,9 +798,8 @@ test("Qwen retries one empty transcript JSON response without response_format", 
         json: async () => ({
           choices: [{
             message: {
-              content: requests.length === 1
-                ? ""
-                : '{"segments":[{"id":"segment-0-0","text":"\u4e2d\u6587\u8bd1\u6587\u3002"}]}',
+              content: "",
+              reasoning_content: "Thinking",
             },
           }],
         }),
@@ -705,11 +812,67 @@ test("Qwen retries one empty transcript JSON response without response_format", 
     "zh",
     "Video",
   );
-  assert.equal(result.success, true);
-  assert.equal(requests.length, 2);
-  assert.deepEqual(requests[0].response_format, { type: "json_object" });
-  assert.equal(Object.hasOwn(requests[1], "response_format"), false);
+  assert.equal(result.success, false);
+  assert.match(result.error, /reasoning without/);
+  assert.equal(requests.length, 1);
+  assert.equal(Object.hasOwn(requests[0], "response_format"), false);
+  assert.equal(requests[0].enable_thinking, false);
   assert.equal(requests[0].max_tokens, 1536);
+});
+
+test("known DashScope endpoints and opted-in gateways receive the thinking control", async () => {
+  for (const [aiBaseUrl, disableQwenThinking] of [
+    ["https://dashscope.aliyuncs.com/compatible-mode/v1", false],
+    ["https://dashscope-intl.aliyuncs.com/compatible-mode/v1", false],
+    ["https://example.com/v1", true],
+  ]) {
+    const helpers = loadBackgroundHelpers({
+      settings: { aiApiKey: "test-key", aiBaseUrl, aiModel: "qwen-flash", disableQwenThinking },
+      fetchImpl: async (_url, options) => {
+        assert.equal(JSON.parse(options.body).enable_thinking, false);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: "translated" } }] }) };
+      },
+    });
+    const result = await helpers.callAiTranslation("Translate.", "Hello.");
+    assert.equal(result.success, true);
+  }
+});
+
+test("local subtitles accept quote-heavy plain text and preserve the numbered row mapping", async () => {
+  const requests = [];
+  const replies = [
+    '2. 他问：“你喜欢这家店吗？”\n1. 她说："因为便宜。"',
+    '他说："因为好吃。"',
+    '{"segments":[{"id":"first","text":"她说 "因为便宜"。"}]}',
+  ];
+  const helpers = loadBackgroundHelpers({
+    settings: { aiBaseUrl: "http://localhost:11434/v1", aiModel: "local-model" },
+    fetchImpl: async (url, options) => {
+      if (url.startsWith("chrome-extension://")) {
+        return { ok: true, text: async () => read("prompts/translation.md") };
+      }
+      requests.push(JSON.parse(options.body));
+      const content = replies.shift();
+      return { ok: true, json: async () => ({ choices: [{ message: { content } }] }) };
+    },
+  });
+  const first = { id: "first", text: 'She said "because it is cheap."' };
+  const second = { id: "second", text: "He asked if she liked the shop." };
+  const translate = (...segments) =>
+    helpers.handleTranslateContent({ segments }, "transcriptBatch", "zh", "Video");
+
+  const batch = await translate(first, second);
+  assert.deepEqual(Array.from(batch.translatedContent.segments, ({ id, text }) => [id, text]), [
+    ["first", '她说："因为便宜。"'],
+    ["second", "他问：“你喜欢这家店吗？”"],
+  ]);
+  assert.match(requests[0].messages[1].content, /^1\. She said.*\n2\. He asked/);
+  const single = await translate(first);
+  assert.equal(single.translatedContent.segments[0].text, '他说："因为好吃。"');
+  const malformed = await translate(first);
+  assert.equal(malformed.success, false);
+  assert.match(malformed.error, /译文格式有误/);
+  assert.equal(requests.length, 3);
 });
 
 test("interface batches use the dedicated Overview and Notes translation prompt", async () => {

@@ -87,6 +87,15 @@
           <label for="aiModel" data-i18n="aiModelLabel">Model (optional)</label>
           <input id="aiModel" name="aiModel" type="text" value="qwen-flash"
             placeholder="qwen-flash" spellcheck="false" />
+          <label class="checkbox-label">
+            <input id="disableQwenThinking" type="checkbox"
+              aria-describedby="disableQwenThinkingHelp" />
+            <span data-i18n="disableQwenThinkingLabel">Disable Qwen thinking on a custom endpoint</span>
+          </label>
+          <p class="help" id="disableQwenThinkingHelp" data-i18n="disableQwenThinkingHelp">
+            Enable this if your gateway forwards Qwen's enable_thinking parameter.
+            Qwen AI Platform and DashScope compatible endpoints already disable thinking.
+          </p>
           <div class="privacy-note" data-i18n="privacyNote">
             When you use AI features, your configured AI endpoint receives
             transcript content and relevant video context.

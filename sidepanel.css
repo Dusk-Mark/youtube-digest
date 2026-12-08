@@ -446,6 +446,25 @@ body {
   position: relative;
 }
 
+.transcript-translation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#transcriptTranslationRange {
+  min-width: 0;
+  padding: 6px;
+  font: inherit;
+  color: inherit;
+}
+
+#transcriptTranslationStatus {
+  margin: 6px 0;
+  font-size: 13px;
+}
+
 /* Transcript search uses one quiet control, so it stays easy to scan. */
 .transcript-search {
   display: flex;

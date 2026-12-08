@@ -76,13 +76,13 @@ YouTube Digest 是一个需要自行提供 API Key 的开源项目，通过 GitH
 
 登录[千问 AI 平台](https://platform.qianwenai.com)并创建 API Key。在 YouTube Digest 设置中，将密钥粘贴到 **API 密钥**，然后保存。
 
-默认 Base URL 为 `https://platform.qianwenai.com/api/v1`，默认模型为 `qwen-flash`。切换到其他 OpenAI 兼容的 Chat Completions 服务时，请填写对应的 Base URL、模型 ID 和密钥。例如 OpenAI 使用 `https://api.openai.com/v1`。像 `http://localhost:11434/v1` 这样的本机接口，可以在服务端允许时将密钥留空。保存其他域名时，Chrome 会请求访问权限。只有发往千问 AI 平台的请求会带上 `enable_thinking: false`。
+默认 Base URL 为 `https://platform.qianwenai.com/api/v1`，默认模型为 `qwen-flash`。切换到其他 OpenAI 兼容的 Chat Completions 服务时，请填写对应的 Base URL、模型 ID 和密钥。例如 OpenAI 使用 `https://api.openai.com/v1`。像 `http://localhost:11434/v1` 这样的本机接口，可以在服务端允许时将密钥留空。保存其他域名时，Chrome 会请求访问权限。千问 AI 平台和已识别的百炼兼容接口会自动带上 `enable_thinking: false`。如果使用支持转发该参数的自定义网关，请勾选「在自定义接口关闭千问思考模式」。
 
 ## 使用 YouTube Digest
 
 1. 打开一个有字幕的普通 YouTube 视频页面。
 2. 点击 YouTube Digest 扩展图标，打开侧边栏。
-3. 阅读带时间戳的字幕，或选择 **Original**、**中文**、**双语**。
+3. 在字幕页选择「中文」或「双语」，再选「全部字幕」或一个 10 分钟区间，点击「翻译」。译文逐批显示，点击「停止」会中断当前请求，已完成的译文会保留。
 4. 打开 **Overview**，查看 AI 生成的章节和重点引用。
 5. 选中字幕，获取 AI 内容讲解。
 6. 从播放器或重点引用中保存笔记，之后可以在 **Notes** 中查看。

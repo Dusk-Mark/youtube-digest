@@ -52,6 +52,8 @@ const YTD_OPTIONS = (() => {
       aiApiKeyPlaceholder: "Paste your provider's API key",
       aiBaseUrlLabel: "Base URL (optional)",
       aiModelLabel: "Model (optional)",
+      disableQwenThinkingLabel: "Disable Qwen thinking on a custom endpoint",
+      disableQwenThinkingHelp: "Enable this if your gateway forwards Qwen's enable_thinking parameter. Qwen AI Platform and DashScope compatible endpoints already disable thinking.",
       invalidBaseUrl: "Enter an HTTPS Base URL or a local HTTP URL without credentials, a query, or a fragment.",
       hostPermissionRequired: "Allow Chrome access to the configured API host to save this setting.",
       saving: "Saving…",
@@ -118,6 +120,8 @@ const YTD_OPTIONS = (() => {
       aiApiKeyPlaceholder: "粘贴所配置服务的 API 密钥",
       aiBaseUrlLabel: "Base URL（可选）",
       aiModelLabel: "模型（可选）",
+      disableQwenThinkingLabel: "在自定义接口关闭千问思考模式",
+      disableQwenThinkingHelp: "如果你的网关支持转发千问的 enable_thinking 参数，请开启此选项。千问 AI 平台和百炼兼容接口已自动关闭思考模式。",
       invalidBaseUrl: "请输入 HTTPS Base URL 或本机 HTTP 地址，请去掉凭据、查询参数和片段。",
       hostPermissionRequired: "请在 Chrome 中允许访问指定的 API 域名，再保存设置。",
       saving: "正在保存…",
@@ -346,6 +350,7 @@ const YTD_OPTIONS = (() => {
     const aiApiKeyInput = doc.getElementById("aiApiKey");
     const aiBaseUrlInput = doc.getElementById("aiBaseUrl");
     const aiModelInput = doc.getElementById("aiModel");
+    const disableQwenThinkingInput = doc.getElementById("disableQwenThinking");
     const customizationPrompt = doc.getElementById("customizationPrompt");
     const copyCustomizationPromptBtn = doc.getElementById(
       "copyCustomizationPromptBtn",
@@ -420,6 +425,7 @@ const YTD_OPTIONS = (() => {
         aiApiKeyInput.value = settings.aiApiKey;
         aiBaseUrlInput.value = settings.aiBaseUrl;
         aiModelInput.value = settings.aiModel;
+        disableQwenThinkingInput.checked = settings.disableQwenThinking === true;
         if (migration.migrated) {
           await storage.set({ [settingsApi.STORAGE_KEY]: settings });
           setStatus(saveStatus, "migrationWarning");
@@ -448,6 +454,7 @@ const YTD_OPTIONS = (() => {
           aiApiKey: aiApiKeyInput.value,
           aiBaseUrl: aiBaseUrlInput.value,
           aiModel: aiModelInput.value,
+          disableQwenThinking: disableQwenThinkingInput.checked,
         });
       } catch {
         setStatus(saveStatus, "invalidBaseUrl");

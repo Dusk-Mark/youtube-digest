@@ -74,13 +74,13 @@ Because this is an unpacked extension, it does not update automatically. After d
 
 Sign in to [Qwen AI Platform](https://platform.qianwenai.com) and create an API key. Paste the key into **API key** in YouTube Digest Settings and select **Save settings**.
 
-The default Base URL is `https://platform.qianwenai.com/api/v1` and the model is `qwen-flash`. To use another OpenAI-compatible Chat Completions provider, enter its Base URL, model ID, and API key. For OpenAI, use `https://api.openai.com/v1`. Local endpoints such as `http://localhost:11434/v1` can omit the key if the server allows it. Chrome requests access to a different host when you save. Only requests to Qwen AI Platform use `enable_thinking: false`.
+The default Base URL is `https://platform.qianwenai.com/api/v1` and the model is `qwen-flash`. To use another OpenAI-compatible Chat Completions provider, enter its Base URL, model ID, and API key. For OpenAI, use `https://api.openai.com/v1`. Local endpoints such as `http://localhost:11434/v1` can omit the key if the server allows it. Chrome requests access to a different host when you save. Qwen AI Platform and supported DashScope endpoints send `enable_thinking: false` automatically. For a custom gateway that forwards this parameter, enable **Disable Qwen thinking on a custom endpoint** in Settings.
 
 ## Use YouTube Digest
 
 1. Open a standard YouTube watch page with captions.
 2. Click the YouTube Digest extension icon to open the side panel.
-3. Read the timestamped transcript, or choose **Original**, **中文**, or **双语**.
+3. In **Transcript**, choose **中文** or **双语**, select all captions or a 10-minute range, then click **翻译**. Results appear batch by batch. **停止** cancels the current request and keeps completed translations.
 4. Open **Overview** when you want AI-generated chapters and key quotes.
 5. Select transcript text when you want an AI explanation.
 6. Save a note from the player or a key quote, then revisit it from **Notes**.

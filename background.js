@@ -37,6 +37,7 @@ async function getSettings() {
 }
 
 const promptFileCache = new Map();
+const transcriptTranslationRequests = new Map();
 
 async function loadPromptSection(fileName, heading, variables = {}) {
   let markdown = promptFileCache.get(fileName);
@@ -77,6 +78,9 @@ async function requestAiCompletion({
   maxTokens,
   temperature,
   responseFormat,
+  measureLatency = false,
+  streamQwen = false,
+  signal,
 }) {
   const settings = await getSettings();
   if (!settings.aiApiKey && !YTD_SETTINGS.isLocalAiEndpoint(settings.aiBaseUrl)) {
@@ -95,14 +99,18 @@ async function requestAiCompletion({
     messages,
   };
   if (isQwen) {
-    body.enable_thinking = false;
     if (typeof temperature === "number") body.temperature = temperature;
     if (responseFormat) body.response_format = responseFormat;
   }
+  if (isQwen || settings.disableQwenThinking) body.enable_thinking = false;
+  if (streamQwen && isQwen) body.stream = true;
   const headers = { "Content-Type": "application/json" };
   if (settings.aiApiKey) headers.Authorization = `Bearer ${settings.aiApiKey}`;
 
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", cancel, { once: true });
   let timeoutKind = "";
   let idleTimeoutId;
   let hardTimeoutId;
@@ -124,6 +132,10 @@ async function requestAiCompletion({
     AI_PROVIDER_HARD_TIMEOUT_MS,
   );
   resetIdleTimeout();
+  const startedAt = Date.now();
+  let headersMs;
+  let usage;
+  let outcome = "error";
   try {
     const response = await fetch(
       YTD_SETTINGS.chatCompletionsUrl(settings),
@@ -135,10 +147,19 @@ async function requestAiCompletion({
         signal: controller.signal,
       },
     );
+    headersMs = Date.now() - startedAt;
     // Headers and body chunks both count as progress.
     resetIdleTimeout();
 
-    const data = await readBoundedAiResponse(response, resetIdleTimeout);
+    const isEventStream = response.ok &&
+      response.headers?.get("content-type")?.includes("text/event-stream");
+    let data;
+    try {
+      data = await readBoundedAiResponse(response, resetIdleTimeout, isEventStream);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new Error(`AI endpoint returned an invalid response (HTTP ${response.status}). Check the API Base URL or server logs.`);
+    }
     if (!response.ok) {
       const errorData = data && typeof data === "object" ? data : {};
       const error = new Error(
@@ -150,13 +171,22 @@ async function requestAiCompletion({
       throw error;
     }
 
-    const text = data.choices?.[0]?.message?.content;
+    usage = data?.usage;
+    const choice = data?.choices?.[0];
+    const text = choice?.message?.content;
     if (typeof text !== "string" || !text.trim()) {
-      const error = new Error("The AI provider returned an empty response.");
+      let message = "The AI provider returned an empty response. Please retry.";
+      if (choice?.message?.reasoning_content) {
+        message = "The model returned reasoning without an answer. Use a non-thinking model or check the Qwen thinking setting.";
+      } else if (choice?.finish_reason === "length") {
+        message = "The model reached its output limit before returning an answer. Try a non-thinking model.";
+      }
+      const error = new Error(message);
       error.code = "EMPTY_AI_RESPONSE";
       throw error;
     }
 
+    outcome = "success";
     return { text, settings };
   } catch (error) {
     if (timeoutKind === "idle") {
@@ -175,17 +205,36 @@ async function requestAiCompletion({
     }
     throw error;
   } finally {
+    if (outcome !== "success") controller.abort();
+    signal?.removeEventListener("abort", cancel);
     clearTimeout(idleTimeoutId);
     clearTimeout(hardTimeoutId);
+    if (measureLatency) {
+      console.info("[YouTube Digest] Translation API", {
+        host: hostname,
+        model: settings.aiModel,
+        thinkingDisabled: body.enable_thinking === false,
+        headersMs,
+        totalMs: Date.now() - startedAt,
+        inputTokens: usage?.prompt_tokens,
+        outputTokens: usage?.completion_tokens,
+        reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens,
+        outcome: timeoutKind || outcome,
+      });
+    }
   }
 }
 
-async function readBoundedAiResponse(response, onActivity) {
+async function readBoundedAiResponse(response, onActivity, isEventStream) {
   const reader = response.body?.getReader?.();
   if (reader) {
     const decoder = new TextDecoder();
     let responseText = "";
     let responseBytes = 0;
+    const message = { content: "" };
+    const choice = { message };
+    let usage;
+    const completion = () => ({ choices: [choice], usage });
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -200,6 +249,34 @@ async function readBoundedAiResponse(response, onActivity) {
         throw error;
       }
       responseText += decoder.decode(value, { stream: true });
+      if (isEventStream) {
+        let newline;
+        while ((newline = responseText.indexOf("\n")) !== -1) {
+          const line = responseText.slice(0, newline).trim();
+          responseText = responseText.slice(newline + 1);
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          if (payload === "[DONE]") {
+            void reader.cancel?.().catch(() => {});
+            return completion();
+          }
+          const event = JSON.parse(payload);
+          if (event.error) {
+            void reader.cancel?.().catch(() => {});
+            throw new Error(event.error.message || "The AI provider returned a stream error.");
+          }
+          usage = event.usage || usage;
+          const part = event.choices?.[0];
+          if (typeof part?.delta?.content === "string") message.content += part.delta.content;
+          if (part?.delta?.reasoning_content) message.reasoning_content = true;
+          if (part?.finish_reason) choice.finish_reason = part.finish_reason;
+        }
+      }
+    }
+    if (isEventStream) {
+      if (choice.finish_reason) return completion();
+      throw new Error("The AI provider closed the response stream before finishing.");
     }
     responseText += decoder.decode();
     return JSON.parse(responseText.trimStart());
@@ -444,13 +521,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   // Translation: send content to the AI provider.
+  if (message.action === "cancelTranscriptTranslation") {
+    transcriptTranslationRequests.get(sender.documentId)?.get(message.requestId)?.abort();
+    return false;
+  }
   if (message.action === "translateContent") {
+    const requestId = message.contentType === "transcriptBatch" &&
+      sender.documentId && typeof message.requestId === "string" ? message.requestId : null;
+    const requests = transcriptTranslationRequests.get(sender.documentId) || new Map();
+    const controller = requestId ? new AbortController() : null;
+    if (controller) {
+      if (requests.has(requestId)) {
+        sendResponse({ success: false, error: "This translation is already running." });
+        return false;
+      }
+      requests.set(requestId, controller);
+      transcriptTranslationRequests.set(sender.documentId, requests);
+    }
     handleTranslateContent(
       message.content,
       message.contentType,
       message.targetLanguage,
       message.videoTitle,
+      controller?.signal,
     )
+      .finally(() => {
+        if (!controller) return;
+        requests.delete(requestId);
+        if (!requests.size) transcriptTranslationRequests.delete(sender.documentId);
+      })
       .then(sendResponse)
       .catch((err) => sendResponse({ success: false, error: err.message }));
     return true;
@@ -919,6 +1018,7 @@ async function handleAnalyzeTranscript(
 
     debugLog("[YouTube Digest] Requesting video analysis", settings.aiModel);
     const { text: responseText } = await requestAiCompletion({
+      streamQwen: true,
       maxTokens: 8192,
       responseFormat: { type: "json_object" },
       messages: [
@@ -1539,6 +1639,27 @@ function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
   };
 }
 
+function parseLocalTranslation(text, segments) {
+  const cleaned = text.trim();
+  if (cleaned.startsWith("{") || cleaned.startsWith("```")) return parseLooseJson(cleaned);
+  if (segments.length === 1) {
+    return { segments: [{ id: segments[0].id, text: cleaned }] };
+  }
+
+  const translations = new Map();
+  for (const line of cleaned.split(/\r?\n/)) {
+    const match = /^\s*(\d+)[.)、．]\s*(\S.*)$/.exec(line);
+    if (!match) continue;
+    const index = Number(match[1]) - 1;
+    if (!segments[index]) continue;
+    translations.set(index, translations.has(index) ? "" : match[2]);
+  }
+  return { segments: Array.from(translations, ([index, text]) => ({
+    id: segments[index].id,
+    text,
+  })) };
+}
+
 /**
  * Translates content using the configured model.
  * @param {Object} content - JSON object containing semantic transcript segments
@@ -1552,6 +1673,7 @@ async function handleTranslateContent(
   contentType,
   targetLanguage,
   videoTitle,
+  signal,
 ) {
   try {
     if (targetLanguage !== "zh") {
@@ -1575,47 +1697,55 @@ async function handleTranslateContent(
     const sourceSegments = validateTranscriptBatchRequest(content);
     const langName = "Simplified Chinese";
     const baseRules = await getTranslationBaseRules(targetLanguage);
+    const useLocalFormat = contentType === "transcriptBatch" &&
+      YTD_SETTINGS.isLocalAiEndpoint(settings.aiBaseUrl);
     const promptSection =
       contentType === "transcriptBatch"
         ? "Transcript batch translation"
         : "Interface content translation";
     const systemPrompt = await loadPromptSection(
       "translation.md",
-      promptSection,
+      useLocalFormat ? "Local transcript translation" : promptSection,
       {
         langName,
         videoTitle: videoTitle || "Unknown",
         baseRules,
+        outputFormat: sourceSegments.length === 1
+          ? "Return only the translated sentence or paragraph as plain text."
+          : "Write one translation per line. Start each line with the matching input number and a period, for example 1. translated text. Keep every number and omit other commentary.",
       },
     );
-    const userContent = JSON.stringify({ segments: sourceSegments });
-    const translationOptions = {
+    const userContent = useLocalFormat
+      ? sourceSegments.map(({ text }, index) => (index + 1) + ". " + text.replace(/\s+/g, " ")).join("\n")
+      : JSON.stringify({ segments: sourceSegments });
+    // The translation prompt already specifies the JSON shape. Avoid the
+    // extra round trip caused by retrying an empty JSON-mode response.
+    const result = await callAiTranslation(systemPrompt, userContent, {
       temperature: 0.2,
       maxTokens: 1536,
-      responseFormat: { type: "json_object" },
-    };
-    let result = await callAiTranslation(
-      systemPrompt,
-      userContent,
-      translationOptions,
-    );
-
-    // The prompt already requires JSON if Qwen's JSON mode returns no content.
-    if (!result.success && result.code === "EMPTY_AI_RESPONSE" &&
-        YTD_SETTINGS.isQwenEndpoint(settings.aiBaseUrl)) {
-      result = await callAiTranslation(systemPrompt, userContent, {
-        temperature: translationOptions.temperature,
-        maxTokens: translationOptions.maxTokens,
-      });
-    }
+      signal,
+    });
     if (!result.success) return result;
 
-    const parsed = parseLooseJson(result.text);
+    let parsed;
+    try {
+      parsed = useLocalFormat
+        ? parseLocalTranslation(result.text, sourceSegments)
+        : parseLooseJson(result.text);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      return {
+        success: false,
+        error: "模型返回的译文格式有误。可以点击该行的 Retry 单独重试。",
+      };
+    }
     const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments);
     if (!aligned.segments.some((segment) => segment.text)) {
       return {
         success: false,
-        error: "Translation returned no valid Chinese segments",
+        error: useLocalFormat
+          ? "本地模型未返回可对齐的中文译文。可以点击该行的 Retry 单独重试。"
+          : "Translation returned no valid Chinese segments",
       };
     }
     return { success: true, translatedContent: aligned };
@@ -1636,13 +1766,15 @@ async function handleTranslateContent(
 async function callAiTranslation(
   systemPrompt,
   userContent,
-  { temperature = 0.3, maxTokens = 8192, responseFormat } = {},
+  { temperature = 0.3, maxTokens = 8192, signal } = {},
 ) {
   try {
     const { text } = await requestAiCompletion({
       temperature,
       maxTokens,
-      responseFormat,
+      measureLatency: true,
+      streamQwen: true,
+      signal,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userContent },

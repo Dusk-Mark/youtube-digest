@@ -19,7 +19,10 @@ var YTD_SETTINGS = (() => {
   }
 
   function isQwenEndpoint(baseUrl) {
-    return new URL(baseUrl).hostname === new URL(DEFAULTS.aiBaseUrl).hostname;
+    const { hostname, pathname } = new URL(baseUrl);
+    return hostname === new URL(DEFAULTS.aiBaseUrl).hostname ||
+      (/^dashscope(?:-intl|-us)?\.aliyuncs\.com$/.test(hostname) &&
+        /^\/compatible-mode(?:\/|$)/.test(pathname));
   }
 
   function normalizeBaseUrl(value) {
@@ -42,6 +45,7 @@ var YTD_SETTINGS = (() => {
       aiApiKey: trimString(input?.aiApiKey),
       aiBaseUrl: normalizeBaseUrl(input?.aiBaseUrl),
       aiModel: trimString(input?.aiModel) || DEFAULTS.aiModel,
+      ...(input?.disableQwenThinking === true ? { disableQwenThinking: true } : {}),
     };
   }
 
@@ -59,7 +63,7 @@ var YTD_SETTINGS = (() => {
 
   function additionalHostPermission(baseUrl) {
     const { protocol, hostname } = new URL(baseUrl);
-    if (isQwenEndpoint(baseUrl)) return null;
+    if (hostname === new URL(DEFAULTS.aiBaseUrl).hostname) return null;
     return `${protocol}//${hostname}/*`;
   }
 

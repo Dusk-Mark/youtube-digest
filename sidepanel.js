@@ -38,7 +38,8 @@ const DISPLAY_LANGUAGE_MODE_KEY = "ytd_display_language_modes_by_video";
 const DISPLAY_LANGUAGE_MODES = new Set(["original", "zh", "bilingual"]);
 let translationGeneration = 0; // Invalidates responses from older UI modes/videos.
 let translationWorkCount = 0;
-let transcriptScrollObserver = null;
+let transcriptTranslationJob = null;
+const TRANSCRIPT_TRANSLATION_RANGE_SECONDS = 600;
 // Stable keys include the video, source mode, language, and semantic segment ID.
 let transcriptParagraphCache = new Map();
 let interfaceTranslationCache = new Map();
@@ -57,8 +58,8 @@ let transcriptSearchIndex = -1;
 
 /**
  * Prevent a stopped service worker or dead message channel from leaving the
- * transcript queue stuck forever. The underlying Chrome message cannot be
- * cancelled, so settled guards deliberately ignore any late response.
+ * transcript queue stuck forever. Explicitly cancel the worker's request
+ * when a transcript batch outlives the message watchdog.
  */
 function sendTranslationMessage(message) {
   return new Promise((resolve, reject) => {
@@ -72,6 +73,7 @@ function sendTranslationMessage(message) {
     };
 
     timeoutId = setTimeout(() => {
+      cancelTranscriptBatch(message.requestId);
       finish(
         reject,
         new Error(
@@ -337,6 +339,9 @@ function handleFrontTabUrl(url, tabId) {
   }
 
   const newVideoId = extractVideoId(url);
+  if (transcriptTranslationJob && newVideoId !== transcriptTranslationJob.videoId) {
+    stopTranscriptTranslation();
+  }
   // Refresh when the video changed, or when we're not currently showing
   // results (e.g. user went home, then clicked back into the same video).
   if (tabId !== youtubeTabId || newVideoId !== currentVideoId || !panelIsShowingResults()) {
@@ -404,6 +409,15 @@ function setupEventListeners() {
   document
     .getElementById("exportTranscriptBtn")
     ?.addEventListener("click", exportTranscript);
+  document.getElementById("translateTranscriptBtn")
+    ?.addEventListener("click", () => { void translateTranscript(); });
+  document.getElementById("stopTranscriptTranslationBtn")
+    ?.addEventListener("click", () => {
+      stopTranscriptTranslation();
+      updateTranscriptTranslationControls("正在停止翻译…");
+    });
+  document.getElementById("transcriptTranslationRange")
+    ?.addEventListener("change", () => updateTranscriptTranslationControls(""));
   document.querySelectorAll(".transcript-mode-btn").forEach((button) => {
     button.addEventListener("click", () => {
       handleDisplayLanguageModeChange(button.dataset.transcriptMode);
@@ -413,6 +427,7 @@ function setupEventListeners() {
 
   // pagehide also covers closing the side panel without a tab change.
   window.addEventListener("pagehide", () => {
+    stopTranscriptTranslation();
     void saveCurrentTranscriptViewState();
   });
 
@@ -560,8 +575,8 @@ async function startDigest(videoId, videoUrl, tabId, request) {
   // Every video change invalidates observer work and in-flight translations.
   if (videoChanged) {
     translationGeneration += 1;
-    if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
-    transcriptScrollObserver = null;
+    stopTranscriptTranslation();
+    transcriptTranslationJob = null;
     resetTranscriptSearch();
     lastTranscriptScrollTop = 0;
     const viewState = await loadTranscriptViewState(videoId);
@@ -631,7 +646,6 @@ async function startDigest(videoId, videoUrl, tabId, request) {
 
     // Setup explain feature
     setupExplainFeature();
-    if (currentTranscriptMode !== "original") translateTranscript();
     return;
   }
 
@@ -690,7 +704,6 @@ async function startDigest(videoId, videoUrl, tabId, request) {
 
   // Setup explain feature for text selection
   setupExplainFeature();
-  if (currentTranscriptMode !== "original") translateTranscript();
 
   // Save transcript to cache (without analysis)
   await saveToCache(videoId);
@@ -771,6 +784,8 @@ async function translateInterfaceSegments(surface, segments, rerender) {
       start < missing.length;
       start += TRANSLATION_BATCH_SIZE
     ) {
+      if (generation !== translationGeneration || videoId !== currentVideoId ||
+          !resultTabIsActive(surface)) break;
       const batch = missing.slice(start, start + TRANSLATION_BATCH_SIZE);
       let result;
       try {
@@ -809,6 +824,7 @@ async function translateInterfaceSegments(surface, segments, rerender) {
       // as it returns instead of waiting for the full Overview or Notes list.
       rerender();
       await updateCache();
+      if (!aligned.some((item) => item.text)) break;
     }
   } catch (error) {
     console.error("[YouTube Digest] Interface translation error:", error);
@@ -1060,6 +1076,13 @@ function renderTranscript() {
     ? `Available caption languages: ${currentCaptionLanguages.join(", ")}`
     : "";
 
+  const segments = getActiveTranscriptSegments();
+  renderTranscriptTranslationControls(segments);
+  if (currentTranscriptMode !== "original") {
+    renderTranscriptModeRows(segments, currentTranscriptMode);
+    return;
+  }
+
   const transcriptList = document.getElementById("transcriptList");
   transcriptList.innerHTML = "";
 
@@ -1067,7 +1090,7 @@ function renderTranscript() {
   if (existingBadge) existingBadge.remove();
 
   // Group entries using smart sentence-boundary + time-guardrail logic
-  const grouped = groupTranscriptEntries(currentTranscript);
+  const grouped = segments;
 
   grouped.forEach((group) => {
     const div = document.createElement("div");
@@ -1473,12 +1496,6 @@ function switchTab(tabName) {
     currentTranscriptMode !== "original"
   ) {
     void translateNotesContent();
-  } else if (
-    tabName === "transcript" &&
-    currentTranscriptMode !== "original" &&
-    !transcriptScrollObserver
-  ) {
-    void translateTranscript();
   }
 }
 
@@ -2539,8 +2556,8 @@ function getActiveTranscriptSegments() {
   return groupTranscriptEntries(currentTranscript || []);
 }
 
-function transcriptTranslationCacheKey(segment) {
-  return `${currentVideoId}:zh:semantic:${segment.id}`;
+function transcriptTranslationCacheKey(segment, videoId = currentVideoId) {
+  return `${videoId}:zh:semantic:${segment.id}`;
 }
 
 function setTranscriptModeButtons(mode) {
@@ -2556,19 +2573,17 @@ async function handleDisplayLanguageModeChange(mode) {
   if (mode === currentTranscriptMode) return;
 
   currentTranscriptMode = mode;
-  await saveDisplayLanguageMode(currentVideoId, mode);
   if (mode !== "original") interfaceTranslationFailures.clear();
   translationGeneration += 1;
-  translationWorkCount = 0;
-  setTranslatingSpinner(false);
-  if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
-  transcriptScrollObserver = null;
   setTranscriptModeButtons(mode);
+  renderTranscript();
+  void saveDisplayLanguageMode(currentVideoId, mode).catch((error) => {
+    console.warn("[YouTube Digest] Could not save display language.", error);
+  });
   const activeTabName =
     document.querySelector(".tab.active")?.dataset.tab || "transcript";
 
   if (mode === "original") {
-    renderTranscript();
     if (currentAnalysis) renderAnalysisResults(currentAnalysis);
     if (currentNotes.length) renderNotes(currentNotes, currentNotesFilterVideoId);
     return;
@@ -2584,8 +2599,6 @@ async function handleDisplayLanguageModeChange(mode) {
     await translateOverviewContent();
   } else if (activeTabName === "notes" && currentNotes.length) {
     await translateNotesContent();
-  } else if (activeTabName === "transcript") {
-    await translateTranscript();
   }
 }
 
@@ -2597,7 +2610,7 @@ function renderTranscriptSegmentContent(segment, mode, translated, error) {
   } else if (error) {
     translationHtml = `${escapeHtml(error)}<button class="translation-retry-btn" type="button">Retry</button>`;
   } else {
-    translationHtml = "Waiting for translation…";
+    translationHtml = "未翻译";
   }
 
   if (mode === "bilingual") {
@@ -2621,7 +2634,7 @@ function renderTranscriptModeRows(segments, mode) {
     const cached = transcriptParagraphCache.get(
       transcriptTranslationCacheKey(segment),
     );
-    div.className = `transcript-entry ${cached ? "translated" : "translating"}`;
+    div.className = `transcript-entry${cached ? " translated" : ""}`;
     div.dataset.seconds = segment.start;
     div.dataset.segmentId = segment.id;
     div.dataset.segmentIndex = index;
@@ -2678,13 +2691,6 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
   );
   if (!row) return;
 
-  if (alignedItem.text) {
-    transcriptParagraphCache.set(
-      transcriptTranslationCacheKey(segment),
-      alignedItem.text,
-    );
-  }
-
   const copy = row.querySelector(".transcript-copy");
   if (copy) {
     copy.outerHTML = renderTranscriptSegmentContent(
@@ -2714,158 +2720,153 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
   }
 }
 
-let activeTranslationQueue = null;
+function getTranscriptTranslationRanges(segments) {
+  const last = segments.at(-1);
+  const end = Math.ceil(last ? Math.max(last.end || 0, last.start + 1) : 0);
+  const ranges = [{ label: "全部字幕", start: 0, end: Infinity }];
+  if (end <= TRANSCRIPT_TRANSLATION_RANGE_SECONDS) return ranges;
+  for (let start = 0; start < end; start += TRANSCRIPT_TRANSLATION_RANGE_SECONDS) {
+    const limit = Math.min(start + TRANSCRIPT_TRANSLATION_RANGE_SECONDS, end);
+    const format = (seconds) =>
+      `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    ranges.push({ label: `${format(start)}–${format(limit)}`, start, end: limit });
+  }
+  return ranges;
+}
 
-async function requestTranscriptTranslationBatch(
-  indices,
-  segments,
-  generation,
-  videoId,
-  mode,
-) {
-  const sourceBatch = indices.map((index) => segments[index]);
+function renderTranscriptTranslationControls(segments) {
+  const controls = document.getElementById("transcriptTranslationControls");
+  const range = document.getElementById("transcriptTranslationRange");
+  controls.hidden = !segments.length || currentTranscriptMode === "original";
+  const sameVideo = range.dataset.videoId === currentVideoId;
+  const previous = sameVideo ? range.value : "0";
+  range.dataset.videoId = currentVideoId || "";
+  const options = getTranscriptTranslationRanges(segments);
+  range.replaceChildren(...options.map(({ label }, index) => {
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = label;
+    return option;
+  }));
+  range.value = options[Number(previous)] ? previous : "0";
+  updateTranscriptTranslationControls(sameVideo ? undefined : "");
+}
+
+function updateTranscriptTranslationControls(message) {
+  const job = transcriptTranslationJob;
+  document.getElementById("transcriptTranslationRange").disabled = Boolean(job);
+  document.getElementById("translateTranscriptBtn").disabled = Boolean(job);
+  const stop = document.getElementById("stopTranscriptTranslationBtn");
+  stop.hidden = !job;
+  stop.disabled = Boolean(job?.stopped);
+  const status = document.getElementById("transcriptTranslationStatus");
+  if (message !== undefined) status.textContent = message;
+}
+
+let transcriptBatchSequence = 0;
+
+function cancelTranscriptBatch(requestId) {
+  if (!requestId) return;
+  chrome.runtime.sendMessage({ action: "cancelTranscriptTranslation", requestId }).catch(() => {});
+}
+
+function stopTranscriptTranslation() {
+  if (!transcriptTranslationJob) return;
+  transcriptTranslationJob.stopped = true;
+  cancelTranscriptBatch(transcriptTranslationJob.requestId);
+}
+
+async function requestTranscriptTranslationBatch(segments, job) {
+  job.requestId = String(++transcriptBatchSequence);
   setTranslatingSpinner(true);
   try {
     const result = await sendTranslationMessage({
       action: "translateContent",
-      content: {
-        segments: sourceBatch.map(({ id, text }) => ({ id, text })),
-      },
+      requestId: job.requestId,
+      content: { segments: segments.map(({ id, text }) => ({ id, text })) },
       contentType: "transcriptBatch",
       targetLanguage: "zh",
-      videoTitle: currentVideoTitle,
+      videoTitle: job.title,
     });
-
-    const isStale =
-      generation !== translationGeneration ||
-      videoId !== currentVideoId ||
-      mode !== currentTranscriptMode;
-    if (isStale) return;
-
-    const responseSegments = result?.success
-      ? result.translatedContent?.segments
-      : [];
-    const aligned = alignTranslatedSegmentBatch(sourceBatch, responseSegments);
-    aligned.forEach((item, batchIndex) => {
-      if (!result?.success) {
-        item.error = result?.error || "Translation failed.";
-      }
-      updateTranslatedRow(
-        sourceBatch[batchIndex],
-        indices[batchIndex],
-        item,
-        generation,
-      );
+    const aligned = alignTranslatedSegmentBatch(segments, result?.translatedContent?.segments);
+    return aligned.map((item) => result?.success ? item : {
+      id: item.id, text: "", error: result?.error || "Translation failed.",
     });
-    refreshTranscriptSearch({ preserveIndex: true, scroll: false });
-    await updateCache();
   } catch (error) {
-    if (generation !== translationGeneration) return;
-    sourceBatch.forEach((segment, batchIndex) => {
-      updateTranslatedRow(
-        segment,
-        indices[batchIndex],
-        { id: segment.id, text: "", error: error.message || "Translation failed." },
-        generation,
-      );
-    });
-    refreshTranscriptSearch({ preserveIndex: true, scroll: false });
+    return segments.map(({ id }) => ({ id, text: "", error: error.message || "Translation failed." }));
   } finally {
+    job.requestId = null;
     setTranslatingSpinner(false);
   }
 }
 
 function retryTranslationSegment(index, generation) {
-  if (generation !== translationGeneration || !activeTranslationQueue) return;
-  const row = document.querySelector(
-    `.transcript-entry[data-segment-index="${index}"]`,
-  );
-  if (row) {
-    row.classList.add("translating");
-    row.classList.remove("translation-failed");
-    const translation = row.querySelector(".transcript-translation");
-    if (translation) {
-      translation.className = "transcript-translation translation-pending";
-      translation.textContent = "Retrying…";
-    }
-  }
-  activeTranslationQueue.enqueue(index, true);
+  if (generation === translationGeneration) void translateTranscript(index);
 }
 
-/**
- * Renders immediately, translates the first small batch, then observes the
- * remaining rows. Batches are sequential so the provider is never flooded.
- */
-async function translateTranscript() {
+async function translateTranscript(retryIndex) {
+  if (transcriptTranslationJob || currentTranscriptMode === "original") return;
   const segments = getActiveTranscriptSegments();
-  if (!segments.length || currentTranscriptMode === "original") return;
-
-  const generation = translationGeneration;
-  const videoId = currentVideoId;
-  const mode = currentTranscriptMode;
-  if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
-
-  const rows = renderTranscriptModeRows(segments, mode);
-  const queue = [];
-  const queued = new Set();
-  let processing = false;
-
-  const processNext = async () => {
-    if (processing || queue.length === 0 || generation !== translationGeneration)
-      return;
-    processing = true;
-    const indices = queue.splice(0, TRANSLATION_BATCH_SIZE);
-    indices.forEach((index) => queued.delete(index));
-    try {
-      await requestTranscriptTranslationBatch(
-        indices,
-        segments,
-        generation,
-        videoId,
-        mode,
-      );
-    } finally {
-      processing = false;
-      if (queue.length && generation === translationGeneration) processNext();
-    }
-  };
-
-  const enqueue = (index, force = false) => {
-    if (!Number.isInteger(index) || !segments[index]) return;
-    const cached = transcriptParagraphCache.has(
-      transcriptTranslationCacheKey(segments[index]),
-    );
-    if ((!force && cached) || queued.has(index)) return;
-    queue.push(index);
-    queued.add(index);
-    // Let all entries reported in the same viewport turn collect before the
-    // worker starts, producing one small contextual multi-segment request.
-    Promise.resolve().then(processNext);
-  };
-  activeTranslationQueue = { enqueue };
-
-  transcriptScrollObserver = new IntersectionObserver(
-    (observerEntries) => {
-      observerEntries
-        .filter((entry) => entry.isIntersecting)
-        .sort(
-          (a, b) =>
-            Number(a.target.dataset.segmentIndex) -
-            Number(b.target.dataset.segmentIndex),
-        )
-        .forEach((entry) => enqueue(Number(entry.target.dataset.segmentIndex)));
-    },
-    {
-      root: document.getElementById("contentArea"),
-      rootMargin: "320px 0px",
-      threshold: 0,
-    },
-  );
-
-  rows.forEach((row, index) => {
-    if (!row.classList.contains("translated")) transcriptScrollObserver.observe(row);
-    if (index < TRANSLATION_BATCH_SIZE) enqueue(index);
+  const rangeIndex = Number(document.getElementById("transcriptTranslationRange").value);
+  const range = getTranscriptTranslationRanges(segments)[rangeIndex];
+  if (!range) return;
+  const indices = segments.flatMap((segment, index) => {
+    const selected = Number.isInteger(retryIndex)
+      ? index === retryIndex
+      : segment.start >= range.start && segment.start < range.end;
+    return selected && !transcriptParagraphCache.has(transcriptTranslationCacheKey(segment))
+      ? [index] : [];
   });
+  if (!indices.length) {
+    updateTranscriptTranslationControls("所选范围没有待翻译字幕。");
+    return;
+  }
+
+  const job = { videoId: currentVideoId, title: currentVideoTitle, stopped: false };
+  transcriptTranslationJob = job;
+  let translated = 0;
+  let failed = 0;
+  let failureMessage = "";
+  try {
+    for (let offset = 0; offset < indices.length && !job.stopped; offset += TRANSLATION_BATCH_SIZE) {
+      if (transcriptTranslationJob !== job) break;
+      const batch = indices.slice(offset, offset + TRANSLATION_BATCH_SIZE);
+      updateTranscriptTranslationControls(`已翻译 ${translated}/${indices.length} 条，正在处理下一批…`);
+      const aligned = await requestTranscriptTranslationBatch(batch.map((index) => segments[index]), job);
+      if (job.stopped && aligned.every((item) => !item.text)) break;
+      aligned.forEach((item, position) => {
+        const index = batch[position];
+        const segment = segments[index];
+        if (item.text) {
+          transcriptParagraphCache.set(transcriptTranslationCacheKey(segment, job.videoId), item.text);
+          translated += 1;
+        } else {
+          failed += 1;
+        }
+        if (transcriptTranslationJob === job && currentTranscriptMode !== "original") {
+          updateTranslatedRow(segment, index, item, translationGeneration);
+        }
+      });
+      if (transcriptTranslationJob !== job) break;
+      refreshTranscriptSearch({ preserveIndex: true, scroll: false });
+      if (aligned.some((item) => item.text)) void updateCache();
+      if (aligned.every((item) => !item.text)) {
+        failureMessage = aligned[0].error || "没有收到可用译文";
+        break;
+      }
+    }
+  } finally {
+    if (transcriptTranslationJob === job) {
+      transcriptTranslationJob = null;
+      const result = `已翻译 ${translated}/${indices.length} 条。`;
+      if (job.stopped) updateTranscriptTranslationControls(result + "已停止。");
+      else if (failureMessage) {
+        updateTranscriptTranslationControls(result + "翻译已暂停。 " + failureMessage);
+      } else if (failed) {
+        updateTranscriptTranslationControls(result + "部分字幕未完成，可再次点击翻译。");
+      } else updateTranscriptTranslationControls(result);
+    }
+  }
 }
 
 function setTranslatingSpinner(show) {
